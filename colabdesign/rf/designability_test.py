@@ -142,6 +142,7 @@ def main(argv):
     mpnn_model.get_af_inputs(af_model)
     outs.append(mpnn_model.sample(num=o.num_seqs//batch_size, batch=batch_size, temperature=sampling_temp))
 
+  # Define metrics based on protocol
   if protocol == "binder":
     af_terms = ["plddt","i_ptm","i_pae","rmsd"]
   elif o.copies > 1:
@@ -149,9 +150,30 @@ def main(argv):
   else:
     af_terms = ["plddt","ptm","pae","rmsd"]
 
+  # Define scoring function
+  def calculate_score(out, idx, protocol):
+    """Calculate combined score based on protocol type"""
+    if protocol == "binder":
+      # For binders: prioritize interface quality (ipTM) over RMSD
+      i_ptm_score = out["i_ptm"][idx]
+      rmsd_score = max(0, 1 - out["rmsd"][idx]/5.0)
+      return 0.6 * i_ptm_score + 0.4 * rmsd_score
+    elif o.copies > 1:
+      # For homo-oligomers: balance interface, overall structure, and RMSD
+      i_ptm_score = out["i_ptm"][idx]
+      ptm_score = out["ptm"][idx]
+      rmsd_score = max(0, 1 - out["rmsd"][idx]/5.0)
+      return 0.5 * i_ptm_score + 0.2 * ptm_score + 0.3 * rmsd_score
+    else:
+      # For other protocols: prioritize overall structure quality
+      ptm_score = out["ptm"][idx]
+      rmsd_score = max(0, 1 - out["rmsd"][idx]/5.0)
+      return 0.4 * ptm_score + 0.6 * rmsd_score
+
   labels = ["design","n","score"] + af_terms + ["seq"]
   data = []
-  best = {"rmsd":np.inf,"design":0,"n":0}
+  best = {"score": -np.inf, "design":0, "n":0, "rmsd":np.inf}
+  
   print("running AlphaFold...")
   os.system(f"mkdir -p {o.loc}/all_pdb")
   with open(f"{o.loc}/design.fasta","w") as fasta:
@@ -170,26 +192,62 @@ def main(argv):
           out["i_pae"][-1] = out["i_pae"][-1] * 31
         if "pae" in out:
           out["pae"][-1] = out["pae"][-1] * 31
+        
+        # Calculate combined score for this design
+        current_score = calculate_score(out, -1, protocol)
         rmsd = out["rmsd"][-1]
-        if rmsd < best["rmsd"]:
-          best = {"design":m,"n":n,"rmsd":rmsd}
+        
+        # Update best design based on combined score
+        if current_score > best["score"]:
+          best = {"design":m, "n":n, "rmsd":rmsd, "score":current_score}
+          if "i_ptm" in out:
+            best["i_ptm"] = out["i_ptm"][-1]
+          if "ptm" in out:
+            best["ptm"] = out["ptm"][-1]
+        
         af_model.save_current_pdb(f"{o.loc}/all_pdb/design{m}_n{n}.pdb")
         af_model._save_results(save_best=True, verbose=False)
         af_model._k += 1
+        
+        # Print scoring information
         score_line = [f'design:{m} n:{n}',f'mpnn:{out["score"][n]:.3f}']
         for t in af_terms:
           score_line.append(f'{t}:{out[t][n]:.3f}')
+        score_line.append(f'combined_score:{current_score:.3f}')
         print(" ".join(score_line)+" "+out["seq"][n])
+        
         line = f'>{"|".join(score_line)}\n{out["seq"][n]}'
         fasta.write(line+"\n")
       data += [[out[k][n] for k in labels] for n in range(o.num_seqs)]
       af_model.save_pdb(f"{o.loc}/best_design{m}.pdb")
 
-  # save best
+  # Save best design with comprehensive information
   with open(f"{o.loc}/best.pdb", "w") as handle:
-    remark_text = f"design {best['design']} N {best['n']} RMSD {best['rmsd']:.3f}"
+    remark_parts = [
+      f"design {best['design']}", 
+      f"N {best['n']}", 
+      f"RMSD {best['rmsd']:.3f}"
+    ]
+    if "i_ptm" in best:
+      remark_parts.append(f"ipTM {best['i_ptm']:.3f}")
+    if "ptm" in best:
+      remark_parts.append(f"pTM {best['ptm']:.3f}")
+    remark_parts.append(f"SCORE {best['score']:.3f}")
+    remark_text = " ".join(remark_parts)
+    
     handle.write(f"REMARK 001 {remark_text}\n")
     handle.write(open(f"{o.loc}/best_design{best['design']}.pdb", "r").read())
+  
+  # Print best design summary
+  print("\n" + "="*80)
+  print(f"BEST DESIGN: design={best['design']} n={best['n']}")
+  print(f"  RMSD: {best['rmsd']:.3f}")
+  if "i_ptm" in best:
+    print(f"  ipTM: {best['i_ptm']:.3f}")
+  if "ptm" in best:
+    print(f"  pTM: {best['ptm']:.3f}")
+  print(f"  Combined Score: {best['score']:.3f}")
+  print("="*80 + "\n")
     
   labels[2] = "mpnn"
   df = pd.DataFrame(data, columns=labels)
